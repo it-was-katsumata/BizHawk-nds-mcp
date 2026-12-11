@@ -108,8 +108,16 @@ Both frame tools work while paused and leave the emulator paused.
 
 Breakpoints are BizHawk memory callbacks on `ARM9 System Bus`. MelonDS only
 supports them with JIT disabled (NDS sync settings). Auto-pause takes effect at
-the end of the frame, not at the instruction. Execute breakpoints report the
-exact instruction address as `PC`; read/write hits report the pipelined r15.
+the end of the frame, not at the instruction.
+
+BizHawk 2.11.1 sends both CPUs' accesses through these callbacks without saying
+which CPU made them, so the bridge works it out by decoding each CPU's current
+instruction. Every hit has `cpu` (`ARM9`, `ARM7`, or `unknown` when it can't be
+told), `PC` (the address of the instruction that made the access, not the
+pipelined r15) and `thumb: true` for Thumb code. ARM7 accesses only count in
+main RAM (0x02000000-0x02FFFFFF), the one region both CPUs see the same; at
+other addresses the ARM7 reaches different registers or memory. Read hits in
+main RAM carry the value read (the core itself passes 0).
 
 | Tool | Description | Parameters |
 |------|-------------|------------|
@@ -126,10 +134,12 @@ exact instruction address as `PC`; read/write hits report the pipelined r15.
 
 ## Trace
 
-Tracing registers an exec callback that fires before every ARM9 instruction, so
-emulation slows down heavily while it runs (JIT must be off). `start_trace`
+Tracing registers an exec callback that fires before every instruction of both
+CPUs, so emulation slows down heavily while it runs (JIT must be off). Only the
+ARM9's instructions are kept (Thumb ones are marked `thumb: true`). `start_trace`
 records the addresses of the next `limit` instructions and stops by itself;
-`emu_debug_trace_and_summarize` counts executed addresses over a few frames.
+`emu_debug_trace_and_summarize` counts executed addresses over a few frames and
+reports how many ARM7 instructions it skipped.
 
 | Tool | Description | Parameters |
 |------|-------------|------------|

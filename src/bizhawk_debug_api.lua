@@ -673,8 +673,8 @@ local CPU = {}
 
 -- MelonDS exposes "ARM9 r0".."ARM9 r15" and "ARM7 r0".."ARM7 r15" (no CPSR,
 -- so no flags or Thumb bit). r15 is the core's pipelined PC, which runs
--- ahead of the executing instruction; exec breakpoints report the exact
--- instruction address instead.
+-- ahead of the executing instruction (+8 in ARM state, +4 in Thumb);
+-- breakpoint hits report the exact instruction address instead.
 function CPU.getState()
     local regs = emu.getregisters()
     if not regs then
@@ -708,6 +708,217 @@ function CPU.getPC()
     local regs = emu.getregisters()
     if not regs then return 0 end
     return regs["ARM9 r15"] or 0
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- WHICH CPU MADE A MEMORY ACCESS
+-- ═══════════════════════════════════════════════════════════════
+--
+-- BizHawk 2.11.1's MelonDS core reports the memory callbacks of BOTH CPUs
+-- as "ARM9 System Bus" (see the FIXME in MelonDS.IDebuggable.cs) and says
+-- nothing about which CPU it was. During a read/write callback the
+-- accessing CPU is in the middle of its instruction: its r15 is the
+-- instruction address + 8 (ARM) or + 4 (Thumb), and its other registers
+-- still hold their values from before the instruction (melonDS writes
+-- loaded values and base write-back after the access). So each CPU's
+-- current instruction is decoded and the one that accesses this address
+-- is taken. During an execute callback the executing CPU's r15 is the
+-- callback address + 8 (ARM) or + 4 (Thumb) exactly.
+
+-- Main RAM (0x02000000-0x02FFFFFF, mirrored) is the same memory for both
+-- CPUs. Elsewhere (I/O, VRAM, WRAM, TCM, BIOS) the same address means
+-- different things to the ARM7, so its accesses there aren't hits.
+local function isSharedRam(addr) return addr >= 0x02000000 and addr <= 0x02FFFFFF end
+
+local function popcount(v)
+    local n = 0
+    while v ~= 0 do n = n + (v & 1); v = v >> 1 end
+    return n
+end
+
+local function asr32(v, s)
+    if s >= 32 then return (v & 0x80000000) ~= 0 and 0xFFFFFFFF or 0 end
+    local r = v >> s
+    if (v & 0x80000000) ~= 0 then r = r | ((0xFFFFFFFF << (32 - s)) & 0xFFFFFFFF) end
+    return r
+end
+
+-- ARM-mode data access of instruction `op` with registers R[0..15].
+-- Returns kind ("read"/"write"/"swap"), first address, last address and
+-- access size, or nil if `op` doesn't access data memory. The address is
+-- nil when it can't be worked out (RRX offset needs the carry flag).
+local function armAccess(op, R)
+    if (op >> 28) == 0xF then return nil end  -- unconditional space (PLD, BLX): no data access
+    local rn = R[(op >> 16) & 0xF]
+    local pre = (op >> 24) & 1 == 1
+    local up = (op >> 23) & 1 == 1
+    local load = (op >> 20) & 1 == 1
+    local function ea(off)
+        if not pre then return rn end
+        return (up and rn + off or rn - off) & 0xFFFFFFFF
+    end
+    if (op >> 26) & 3 == 1 then  -- LDR/STR/LDRB/STRB
+        local regOff = (op >> 25) & 1 == 1
+        if regOff and (op >> 4) & 1 == 1 then return nil end  -- undefined
+        local size = (op >> 22) & 1 == 1 and 1 or 4
+        local off
+        if not regOff then
+            off = op & 0xFFF
+        else
+            local rm, st, sh = R[op & 0xF], (op >> 5) & 3, (op >> 7) & 0x1F
+            if st == 0 then off = (rm << sh) & 0xFFFFFFFF
+            elseif st == 1 then off = sh == 0 and 0 or rm >> sh
+            elseif st == 2 then off = asr32(rm, sh == 0 and 32 or sh)
+            elseif sh ~= 0 then off = ((rm >> sh) | (rm << (32 - sh))) & 0xFFFFFFFF
+            else return load and "read" or "write", nil, nil, size end  -- RRX
+        end
+        local a = ea(off)
+        return load and "read" or "write", a, a + size - 1, size
+    end
+    if (op >> 25) & 7 == 0 and (op & 0x90) == 0x90 then
+        local sh = (op >> 5) & 3
+        if sh == 0 then
+            if (op & 0x0FB00FF0) == 0x01000090 then  -- SWP/SWPB
+                local size = (op >> 22) & 1 == 1 and 1 or 4
+                return "swap", rn, rn + size - 1, size
+            end
+            return nil  -- multiplies
+        end
+        local off = (op >> 22) & 1 == 1 and (((op >> 4) & 0xF0) | (op & 0xF)) or R[op & 0xF]
+        local a = ea(off)
+        if load then  -- LDRH, LDRSB, LDRSH
+            local size = sh == 2 and 1 or 2
+            return "read", a, a + size - 1, size
+        end
+        if sh == 1 then return "write", a, a + 1, 2 end   -- STRH
+        return sh == 2 and "read" or "write", a, a + 7, 8  -- LDRD / STRD
+    end
+    if (op >> 25) & 7 == 4 then  -- LDM/STM
+        local n = popcount(op & 0xFFFF)
+        if n == 0 then return nil end
+        local lo
+        if up then lo = pre and rn + 4 or rn else lo = pre and rn - 4 * n or rn - 4 * n + 4 end
+        lo = lo & 0xFFFFFFFF
+        return load and "read" or "write", lo, lo + 4 * n - 1, 4
+    end
+    return nil
+end
+
+-- Thumb-mode data access of the 16-bit instruction `op` (see armAccess).
+local function thumbAccess(op, R)
+    local rb, ro = R[(op >> 3) & 7], R[(op >> 6) & 7]
+    local imm5 = (op >> 6) & 0x1F
+    if (op >> 11) == 0x09 then  -- LDR Rd, [PC, #imm]
+        local a = ((R[15] & ~2) + (op & 0xFF) * 4) & 0xFFFFFFFF
+        return "read", a, a + 3, 4
+    elseif (op >> 12) == 0x5 then  -- register offset
+        local a = (rb + ro) & 0xFFFFFFFF
+        local opc = (op >> 9) & 7
+        local size = ({ [0] = 4, 2, 1, 1, 4, 2, 1, 2 })[opc]
+        return opc >= 3 and "read" or "write", a, a + size - 1, size
+    elseif (op >> 13) == 0x3 then  -- STR/LDR/STRB/LDRB #imm5
+        local size = (op >> 12) & 1 == 1 and 1 or 4
+        local a = (rb + imm5 * size) & 0xFFFFFFFF
+        return (op >> 11) & 1 == 1 and "read" or "write", a, a + size - 1, size
+    elseif (op >> 12) == 0x8 then  -- STRH/LDRH #imm5
+        local a = (rb + imm5 * 2) & 0xFFFFFFFF
+        return (op >> 11) & 1 == 1 and "read" or "write", a, a + 1, 2
+    elseif (op >> 12) == 0x9 then  -- STR/LDR [SP, #imm]
+        local a = (R[13] + (op & 0xFF) * 4) & 0xFFFFFFFF
+        return (op >> 11) & 1 == 1 and "read" or "write", a, a + 3, 4
+    elseif (op & 0xF600) == 0xB400 then  -- PUSH/POP
+        local n = popcount(op & 0xFF) + ((op >> 8) & 1)
+        local sp = R[13]
+        if (op >> 11) & 1 == 1 then return "read", sp, sp + 4 * n - 1, 4 end
+        local lo = (sp - 4 * n) & 0xFFFFFFFF
+        return "write", lo, lo + 4 * n - 1, 4
+    elseif (op >> 12) == 0xC then  -- STMIA/LDMIA
+        local n = popcount(op & 0xFF)
+        if n == 0 then return nil end
+        local base = R[(op >> 8) & 7]
+        return (op >> 11) & 1 == 1 and "read" or "write", base, base + 4 * n - 1, 4
+    end
+    return nil
+end
+
+-- Work out which CPU's current instruction made a `kind` ("read"/"write")
+-- access to `addr`. Returns { cpu = 9|7, pc = instruction address,
+-- thumb = bool, size = access size } or nil when it can't be told.
+local function attributeAccess(kind, addr)
+    local regs = emu.getregisters()
+    if not regs then return nil end
+    local best, bestScore, tie = nil, 0, false
+    local word = addr & ~3
+    for _, n in ipairs({ 9, 7 }) do
+        local R = {}
+        for r = 0, 15 do R[r] = regs["ARM" .. n .. " r" .. r] or 0 end
+        local domain = "ARM" .. n .. " System Bus"
+        for _, thumb in ipairs({ false, true }) do
+            local pc = (R[15] - (thumb and 4 or 8)) & 0xFFFFFFFF
+            local ok, op
+            if thumb then ok, op = pcall(memory.read_u16_le, pc, domain)
+            elseif pc & 3 == 0 then ok, op = pcall(memory.read_u32_le, pc, domain) end
+            if ok and type(op) == "number" then
+                local k, lo, hi, size = (thumb and thumbAccess or armAccess)(op, R)
+                if k == kind or k == "swap" then
+                    -- 2: the instruction's address range covers this access;
+                    -- 1: right kind of instruction, address unknown.
+                    local score = 1
+                    if lo then score = (word >= (lo & ~3) and word <= (hi & ~3)) and 2 or 0 end
+                    if score > bestScore then
+                        best, bestScore, tie = { cpu = n, pc = pc, thumb = thumb, size = size }, score, false
+                    elseif score > 0 and score == bestScore and best and best.cpu ~= n then
+                        tie = true
+                    end
+                end
+            end
+        end
+    end
+    if tie then return nil end
+    return best
+end
+
+-- For an execute callback at `addr`: is the ARM9 executing it? Returns
+-- false (ARM state) or true (Thumb) if so, nil if not. One register read,
+-- as this runs for every instruction while tracing.
+local function arm9Executing(addr)
+    local d = ((emu.getregister("ARM9 r15") or 0) - addr) & 0xFFFFFFFF
+    if d == 8 then return false elseif d == 4 then return true end
+    return nil
+end
+
+-- The same test for a callback that sees every instruction, as tracing
+-- does. Reading a register is the costly part of a trace callback, so
+-- this reads ARM9 r15 only when the flow of instructions breaks: the core
+-- runs each CPU for a stretch at a time, and an instruction that directly
+-- follows the last one (+4 in ARM state, +2 in Thumb) comes from the same
+-- CPU. The only case this gets wrong is the other CPU resuming at exactly
+-- that next address. Make a new one for each trace.
+local function newArm9Tracker()
+    local last, lastArm9, lastThumb = nil, false, false
+    return function(addr)
+        if last then
+            local step = (addr - last) & 0xFFFFFFFF
+            if lastArm9 then
+                if step == (lastThumb and 2 or 4) then last = addr; return lastThumb end
+            elseif step == 2 or step == 4 then
+                last = addr; return nil
+            end
+        end
+        local thumb = arm9Executing(addr)
+        last, lastArm9, lastThumb = addr, thumb ~= nil, thumb or false
+        return thumb
+    end
+end
+
+-- For an execute callback at `addr`: which CPU is executing it (9, 7 or
+-- nil) and whether in Thumb state.
+local function executingCpu(addr)
+    local thumb = arm9Executing(addr)
+    if thumb ~= nil then return 9, thumb end
+    local d = ((emu.getregister("ARM7 r15") or 0) - addr) & 0xFFFFFFFF
+    if d == 8 then return 7, false elseif d == 4 then return 7, true end
+    return nil, false
 end
 
 -- ═══════════════════════════════════════════════════════════════
@@ -827,14 +1038,38 @@ function Breakpoints.add(bpType, addr, options)
     -- Runs inside the core's memory callback: keep it cheap (no file I/O,
     -- no console spam) since hot addresses can fire thousands of times a frame.
     local callback = function(address, value, flags)
-        -- For execute breakpoints `address` is the exact instruction address.
-        local pc = (bpType == "execute") and address or CPU.getPC()
+        -- The core reports both CPUs' accesses here (see "WHICH CPU MADE A
+        -- MEMORY ACCESS"), so find the CPU and the instruction first.
+        local cpu, pc, thumb
+        if bpType == "execute" then
+            cpu, thumb = executingCpu(address)
+            pc = address
+        else
+            local who = attributeAccess(bpType, address)
+            if who then
+                cpu, pc, thumb = who.cpu, who.pc, who.thumb
+                -- Read callbacks come before the read, with value 0; the
+                -- value being read is still in memory. (Only main RAM is
+                -- peeked: reading I/O registers can have side effects.)
+                if bpType == "read" and isSharedRam(address) then
+                    local rd = ({ [1] = memory.readbyte, [2] = memory.read_u16_le })[who.size]
+                        or memory.read_u32_le
+                    local ok, v = pcall(rd, address, "ARM" .. cpu .. " System Bus")
+                    if ok and type(v) == "number" then value = v end
+                end
+            end
+        end
+        -- An ARM7 access outside main RAM is to a different place than
+        -- this ARM9 address (I/O, VRAM, WRAM and BIOS differ per CPU).
+        if cpu == 7 and not isSharedRam(address) then return end
         local info = {
             breakpointId = id,
             type = bpType,
             address = hexAddr(address),
             value = value,
-            PC = hexAddr(pc),
+            cpu = cpu and ("ARM" .. cpu) or "unknown",
+            thumb = cpu and thumb or nil,
+            PC = pc and hexAddr(pc) or nil,
             registers = CPU.getRegisters(),
             timestamp = os.time(),
             frameCount = emu.framecount()
@@ -850,7 +1085,7 @@ function Breakpoints.add(bpType, addr, options)
         if bp then
             bp.hitCount = (bp.hitCount or 0) + 1
             if bp.hitCount == 1 then
-                log("Breakpoint " .. id .. " first hit at PC " .. hexAddr(pc))
+                log("Breakpoint " .. id .. " first hit at PC " .. (pc and hexAddr(pc) or "unknown"))
             end
         end
 
@@ -949,8 +1184,9 @@ end
 -- TRACE LOGGER API
 -- ═══════════════════════════════════════════════════════════════
 
--- Execution trace via event.onmemoryexecuteany: fires before every ARM9
--- instruction, so it is CPU-intensive. Recording stops by itself after
+-- Execution trace via event.onmemoryexecuteany: fires before every
+-- instruction of BOTH CPUs (the ARM7's are skipped here), so it is
+-- CPU-intensive. Recording stops by itself after
 -- `limit` instructions (default traceMaxLines). Requires JIT disabled.
 local Trace = {}
 local traceGuid = nil
@@ -970,9 +1206,12 @@ function Trace.start(limit)
     end
     stopTraceCallback()
     traceLog = {}
+    local arm9Thumb = newArm9Tracker()
     local ok, guid = pcall(event.onmemoryexecuteany, function(addr)
+        local thumb = arm9Thumb(addr)
+        if thumb == nil then return end  -- an ARM7 instruction
         local n = #traceLog + 1
-        traceLog[n] = { pc = hexAddr(addr) }
+        traceLog[n] = { pc = hexAddr(addr), thumb = thumb or nil }
         if n >= limit then stopTraceCallback() end
     end, "trace", DEFAULT_SYSTEM_DOMAIN)
     if not ok then
@@ -1014,8 +1253,12 @@ function Trace.hotspots(frames, topN)
         return { error = "Invalid frames: must be an integer 1-60" }
     end
     stopTraceCallback()
-    local counts, total = {}, 0
+    local counts, thumbs, total, arm7 = {}, {}, 0, 0
+    local arm9Thumb = newArm9Tracker()
     local ok, guid = pcall(event.onmemoryexecuteany, function(addr)
+        local thumb = arm9Thumb(addr)
+        if thumb == nil then arm7 = arm7 + 1; return end
+        if thumb then thumbs[addr] = true end
         counts[addr] = (counts[addr] or 0) + 1
         total = total + 1
     end, "hotspots", DEFAULT_SYSTEM_DOMAIN)
@@ -1032,10 +1275,11 @@ function Trace.hotspots(frames, topN)
     table.sort(list, function(a, b) return a.count > b.count end)
     local top = {}
     for i = 1, math.min(topN, #list) do
-        top[i] = { pc = hexAddr(list[i].addr), count = list[i].count }
+        top[i] = { pc = hexAddr(list[i].addr), count = list[i].count,
+                   thumb = thumbs[list[i].addr] }
     end
     return { framesTraced = frames, instructionsExecuted = total,
-             uniqueAddresses = #list, hotspots = top }
+             arm7InstructionsSkipped = arm7, uniqueAddresses = #list, hotspots = top }
 end
 
 -- ═══════════════════════════════════════════════════════════════

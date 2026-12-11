@@ -212,9 +212,14 @@ function event.unregisterbyid(id)
     return existed
 end
 
--- Simulate the core touching memory: fires matching callbacks.
-function Mock.access(kind, addr, value, pc)
-    if pc then Mock.regs["ARM9 r15"] = pc end
+-- Simulate the core touching memory: fires matching callbacks. As in
+-- BizHawk's MelonDS core, both CPUs' accesses arrive here, and the
+-- accessing CPU's r15 runs ahead of its instruction at `pc` (+8 in ARM
+-- state, +4 in Thumb). For "execute", `pc` defaults to `addr`. `cpu` is
+-- 9 (default) or 7.
+function Mock.access(kind, addr, value, pc, cpu, thumb)
+    if kind == "execute" then pc = pc or addr end
+    if pc then Mock.regs["ARM" .. (cpu or 9) .. " r15"] = pc + (thumb and 4 or 8) end
     Mock.inCallback = true
     for _, cb in pairs(Mock.callbacks) do
         if cb.kind == kind and (cb.addr == nil or cb.addr == addr) then

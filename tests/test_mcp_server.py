@@ -85,12 +85,17 @@ def test_narrow_candidates(server):
 
 
 def test_capture_write_source(server):
+    with server.bridge.lock:
+        server.bridge.mock.poke32(0x02003000, 0xE5801000)  # str r1, [r0]
+        server.bridge.mock.regs["ARM9 r0"] = 0x02000500
+
     def frame(_n):
         server.bridge.mock.access("write", 0x02000500, 1, 0x02003000)
     with server.bridge.lock:
         server.bridge.mock.onFrame = frame
     r = call(server, "emu_debug_capture_write_source", address="0x02000500", frames=3)
     assert r["hits"][0]["pc"] == "$02003000"
+    assert r["hits"][0]["cpu"] == "ARM9"
     assert r["totalHits"] >= 3
 
 

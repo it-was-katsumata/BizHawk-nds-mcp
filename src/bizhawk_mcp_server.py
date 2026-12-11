@@ -694,7 +694,7 @@ def tool_definitions() -> list[Tool]:
         # ═══════════════════════════════════════════════════════════════
         Tool(
             name="emu_debug_add_breakpoint",
-            description="Add a debug breakpoint on an ARM9 System Bus address. Types: 'read', 'write', 'execute'. Uses BizHawk memory callbacks (MelonDS JIT must be off). Hits are recorded; read them with emu_debug_get_breakpoint_hits.",
+            description="Add a debug breakpoint on an ARM9 System Bus address. Types: 'read', 'write', 'execute'. Uses BizHawk memory callbacks (MelonDS JIT must be off). Hits are recorded; read them with emu_debug_get_breakpoint_hits. Each hit gives the CPU that made the access ('ARM9', or 'ARM7' for main RAM, which both CPUs share) and PC, the address of the instruction that made it.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -759,7 +759,7 @@ def tool_definitions() -> list[Tool]:
         # ═══════════════════════════════════════════════════════════════
         Tool(
             name="emu_debug_start_trace",
-            description="Record the addresses of the next N ARM9 instructions executed (exec callback per instruction: emulation slows heavily while recording; it stops by itself at the limit). MelonDS JIT must be off.",
+            description="Record the addresses of the next N ARM9 instructions executed (exec callback per instruction: emulation slows heavily while recording; it stops by itself at the limit). ARM7 instructions are left out; Thumb ones are marked thumb=true. MelonDS JIT must be off.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1509,14 +1509,15 @@ def run_tool(name: str, arguments: dict) -> dict:
                 if bp_id:
                     send_command("breakpoint.remove", bpId=bp_id, timeout=FAST_TIMEOUT)
                 
-                # Step 6: Aggregate hits by PC
+                # Step 6: Aggregate hits by CPU and PC (main RAM is shared, so
+                # the ARM7 can write it too)
                 pc_counts = {}
                 for hit in hits:
                     pc = hit.get("PC", "unknown")
-                    if pc not in pc_counts:
-                        pc_counts[pc] = {"pc": pc, "count": 0, "lastValue": None}
-                    pc_counts[pc]["count"] += 1
-                    pc_counts[pc]["lastValue"] = hit.get("value")
+                    cpu = hit.get("cpu", "unknown")
+                    site = pc_counts.setdefault((cpu, pc), {"cpu": cpu, "pc": pc, "count": 0, "lastValue": None})
+                    site["count"] += 1
+                    site["lastValue"] = hit.get("value")
                 
                 sorted_hits = sorted(pc_counts.values(), key=lambda x: x["count"], reverse=True)[:20]
                 
