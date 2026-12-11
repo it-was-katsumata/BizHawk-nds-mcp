@@ -57,6 +57,28 @@ def test_bridge_reconnects_to_a_restarted_server(socket_server, monkeypatch):
         new.stop()
 
 
+def test_bridge_does_not_dial_a_killed_server(socket_server, monkeypatch):
+    # A killed server (kill -9, a crash) can't remove debug_server.json, so
+    # it is left with a timestamp that looks recent for a few seconds.
+    # Dialing a port nobody listens on can crash or stall real EmuHawk, so
+    # the bridge must wait until the announcement is seen being refreshed.
+    srv = socket_server
+    dials = []
+    real_set_port = srv.fake_comm.socketServerSetPort
+    monkeypatch.setattr(srv.fake_comm, "socketServerSetPort",
+                        lambda port: (dials.append(port), real_set_port(port))[1])
+    srv.comm_bridge.stop()  # drops the connection and removes the file
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]  # nobody listens here once closed
+    with open(srv.SERVER_INFO_FILE, "w", encoding="utf-8") as f:
+        json.dump({"port": dead_port, "pid": 999999, "timestamp": int(time.time())}, f)
+    # Commands still work over the files while the bridge waits.
+    assert call(srv, "emu_debug_read_memory", address="0x02000000")["success"] is True
+    time.sleep(4.5)  # several reconnect checks, all within the file's max age
+    assert dials == []
+
+
 class RawBridgeClient:
     """Speaks the bridge side of the protocol by hand."""
 

@@ -1940,6 +1940,7 @@ local Sock = {
     misses = 0,         -- answers missed in a row
     pending = nil,      -- response to deliver with the next message
     nextCheck = 0,      -- os.time() at which to look for a server again
+    seen = nil,         -- last announcement looked at: {pid, port, timestamp}
 }
 
 local function sockSend(msg)
@@ -1965,21 +1966,37 @@ end
 local function sockDrop(why)
     Sock.active = false
     Sock.awaiting = false
+    Sock.seen = nil
     console.log("[SOCKET] " .. why .. "; using file IPC until the MCP server is back")
 end
 
--- (Re)connect, but only to a server that announced itself recently in
--- debug_server.json: on Windows a connect to a port nobody listens on can
--- block EmuHawk for a couple of seconds.
+-- (Re)connect, but only to a server that is still alive. Connecting to a
+-- port nobody listens on is never safe: on Windows it can block EmuHawk for
+-- a couple of seconds, and in BizHawk 2.11.1 on Linux/Mono it can crash
+-- EmuHawk outright (pcall doesn't help). A server that was killed leaves
+-- debug_server.json behind with a timestamp that still looks recent, so a
+-- recent timestamp alone isn't enough: the server must be seen refreshing
+-- it. The first look only notes the announcement; the bridge dials on a
+-- later look once the same server's timestamp has moved on.
 local function sockReconnect()
     local now = os.time()
     if now < Sock.nextCheck then return end
     Sock.nextCheck = now + SOCKET_RECHECK_SECONDS
     local info = parseJson(readFile(SERVER_INFO_FILE) or "")
-    if type(info) ~= "table" or math.type(info.port) ~= "integer"
-        or now - (tonumber(info.timestamp) or 0) > SERVER_INFO_MAX_AGE then
+    local stamp = type(info) == "table" and tonumber(info.timestamp) or nil
+    if type(info) ~= "table" or math.type(info.port) ~= "integer" or not stamp
+        or now - stamp > SERVER_INFO_MAX_AGE then
+        Sock.seen = nil
         return
     end
+    local seen = Sock.seen
+    if not (seen and seen.pid == info.pid and seen.port == info.port) then
+        -- A server we haven't looked at before: look again before dialing.
+        Sock.seen = {pid = info.pid, port = info.port, timestamp = stamp}
+        return
+    end
+    if stamp <= seen.timestamp then return end  -- not refreshed: maybe dead
+    Sock.seen = nil
     -- Setting the port makes BizHawk open a new connection.
     if pcall(comm.socketServerSetPort, info.port) then sockStart() end
     if not Sock.active then Sock.nextCheck = now + SOCKET_RETRY_AFTER_FAIL end
