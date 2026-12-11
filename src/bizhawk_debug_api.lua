@@ -64,6 +64,7 @@ local STATE_FILE = BASE_PATH .. "debug_state.json"
 local COMMAND_FILE = BASE_PATH .. "debug_commands.json"
 local RESPONSE_FILE = BASE_PATH .. "debug_response.json"
 local TRACE_FILE = BASE_PATH .. "debug_trace.json"
+local SERVER_INFO_FILE = BASE_PATH .. "debug_server.json"  -- written by the MCP server
 
 -- NDS main RAM is 4 MB (0x02000000..0x023FFFFF). Memory.search and
 -- Memory.snapshot sweep all of it by default on ARM9 System Bus, so the
@@ -80,60 +81,46 @@ local MAX_RANGE = 0x10000          -- cap on memory.readRange length
 local DEFAULT_SYSTEM_DOMAIN = "ARM9 System Bus"
 
 -- ═══════════════════════════════════════════════════════════════
--- SOCKET CONFIGURATION (LuaSocket - Fast Communication)
+-- SOCKET CONFIGURATION (BizHawk's built-in comm.socketServer* client)
 -- ═══════════════════════════════════════════════════════════════
+--
+-- EmuHawk's Lua can only open an OUTBOUND socket, so the Python MCP server
+-- listens and this script is the client. The client object exists only when
+-- EmuHawk was started with --socket_ip=127.0.0.1 --socket_port=9876, and
+-- EmuHawk connects during startup (it shows a fatal error if nothing is
+-- listening yet), so start the MCP server first. Without the flags
+-- everything goes through the JSON files, as before.
+--
+-- Protocol (BizHawk 2.6.2+ frames each message as "<byte length> <payload>"):
+-- every loop iteration this script sends READY or "RESULT <json>", and the
+-- server answers each message at once with NONE or a command. The answer
+-- is read at the start of the NEXT iteration, by which time it is already
+-- buffered, so receiving does not stall emulation.
+--
+-- BizHawk 2.11.1 quirks this relies on (SocketServer.cs):
+--   - socketServerIsConnected() only reports that a connect once succeeded,
+--     so a dead peer is detected from a failed send or a missing answer.
+--   - Every (re)connect makes a new socket with an infinite receive
+--     timeout, so the timeout is set again after each connect.
+--   - ReceiveString spins forever if a read returns end-of-stream while it
+--     reads a length prefix. The Python side therefore always aborts with
+--     RST (SO_LINGER 0), so the first read after a reset fails cleanly. But
+--     later reads on a reset socket can return end-of-stream (Linux), so
+--     this script never calls socketServerResponse twice without a
+--     successful send in between: a send on a dead connection fails, and
+--     the connection is then dropped before anything reads from it again.
 
-local SOCKET_PORT = 9876
-local SOCKET_ENABLED = true  -- Try socket first, fallback to file
-local socketServer = nil
-local socketClient = nil
-local socketInitialized = false
+local SOCKET_RECEIVE_TIMEOUT_MS = 50     -- only waited for when an answer is missing
+local SOCKET_MAX_MISSES = 3              -- missing answers in a row before giving up
+local SOCKET_RECHECK_SECONDS = 2         -- how often to look for a (new) MCP server
+local SOCKET_RETRY_AFTER_FAIL = 10       -- back-off after a failed connect
+local SERVER_INFO_MAX_AGE = 5            -- seconds; the server refreshes it every second
 
--- Try to load LuaSocket
-local socket = nil
-local socketOk, socketErr = pcall(function()
-    socket = require("socket")
-end)
-
-if socketOk and socket then
-    console.log("[SOCKET] LuaSocket loaded successfully — using TCP")
-else
-    -- File-IPC fallback is the supported path for this NDS fork.  The
-    -- upstream q8fft2 repo ships a lua/socket.lua but BizHawk's Lua
-    -- engine doesn't pick it up reliably across versions, and file IPC
-    -- works fine for our use case (sub-second latency, no port to
-    -- configure).  Silencing the long error trace to reduce noise.
-    console.log("[SOCKET] LuaSocket not available — using file IPC (fine, no action needed)")
-    SOCKET_ENABLED = false
-end
-
-
--- Initialize TCP server using LuaSocket
-local function initSocketServer()
-    if not SOCKET_ENABLED or not socket then return false end
-    
-    local ok, err = pcall(function()
-        socketServer = socket.tcp()
-        socketServer:setoption("reuseaddr", true)
-        local bindOk, bindErr = socketServer:bind("127.0.0.1", SOCKET_PORT)
-        if not bindOk then
-            error("Bind failed: " .. tostring(bindErr))
-        end
-        socketServer:listen(1)
-        socketServer:settimeout(0)  -- Non-blocking!
-        socketInitialized = true
-    end)
-    
-    if ok then
-        console.log("[SOCKET] TCP Server listening on port " .. SOCKET_PORT)
-        return true
-    else
-        console.log("[SOCKET] Server init failed: " .. tostring(err))
-        SOCKET_ENABLED = false
-        return false
-    end
-end
-
+-- Optional LuaSocket, used only for sub-second wall-clock time in the
+-- input.sequence `sleep` step. BizHawk doesn't bundle it; without it,
+-- `sleep` counts 60 frames per second.
+local luasocket = nil
+pcall(function() luasocket = require("socket") end)
 
 
 
@@ -465,27 +452,55 @@ local function readBlock(addr, length, domain)
     return table.concat(parts)
 end
 
-function Memory.read(addr, domain)
-    addr = parseAddress(addr)
-    if addr == nil then
-        return { error = "Invalid address" }
+-- Multi-byte values are little-endian, 1, 2 or 4 bytes wide. Negative
+-- values are encoded as two's complement (-1 with size 2 is 0xFFFF).
+local function checkSize(size)
+    size = size or 1
+    if size ~= 1 and size ~= 2 and size ~= 4 then
+        return nil, "Invalid size: must be 1, 2 or 4"
     end
-    local d, err = resolveDomain(domain)
-    if not d then return { error = err } end
-    return memory.readbyte(addr, d)
+    return size
 end
 
-function Memory.write(addr, value, domain)
+local function packValue(value, size)
+    if math.type(value) ~= "integer" then return nil, "Invalid value: must be an integer" end
+    local limit = 1 << (8 * size)
+    if value < -(limit >> 1) or value >= limit then
+        return nil, "Invalid value: out of range for " .. size .. " byte(s)"
+    end
+    return string.pack("<I" .. size, value & (limit - 1))
+end
+
+function Memory.read(addr, domain, size)
     addr = parseAddress(addr)
     if addr == nil then
         return { error = "Invalid address" }
     end
-    if math.type(value) ~= "integer" or value < 0 or value > 255 then
-        return { error = "Invalid value: must be an integer 0-255" }
-    end
-    local d, err = resolveDomain(domain)
+    local err
+    size, err = checkSize(size)
+    if not size then return { error = err } end
+    local d
+    d, err = resolveDomain(domain)
     if not d then return { error = err } end
-    memory.writebyte(addr, value, d)
+    if size == 1 then return memory.readbyte(addr, d) end
+    return (string.unpack("<I" .. size, readBlock(addr, size, d)))
+end
+
+function Memory.write(addr, value, domain, size)
+    addr = parseAddress(addr)
+    if addr == nil then
+        return { error = "Invalid address" }
+    end
+    local err, bytes, d
+    size, err = checkSize(size)
+    if not size then return { error = err } end
+    bytes, err = packValue(value, size)
+    if not bytes then return { error = err } end
+    d, err = resolveDomain(domain)
+    if not d then return { error = err } end
+    for k = 1, size do
+        memory.writebyte(addr + k - 1, bytes:byte(k), d)
+    end
     return { written = true }
 end
 
@@ -527,21 +542,30 @@ local function resolveRegion(opts)
     return { domain = d, start = start, length = length }
 end
 
+-- opts: region fields plus size (1/2/4) and aligned (size > 1 only;
+-- default true, since DS code keeps 16/32-bit values aligned).
 function Memory.search(value, opts)
-    if math.type(value) ~= "integer" or value < 0 or value > 255 then
-        return { error = "Invalid value: must be an integer 0-255" }
-    end
-    local region, err = resolveRegion(opts)
+    opts = opts or {}
+    local size, err = checkSize(opts.size)
+    if not size then return { error = err } end
+    local needle
+    needle, err = packValue(value, size)
+    if not needle then return { error = err } end
+    local region
+    region, err = resolveRegion(opts)
     if not region then return { error = err } end
     local block = readBlock(region.start, region.length, region.domain)
+    local aligned = size > 1 and opts.aligned ~= false
+    local unsigned = string.unpack("<I" .. size, needle)
     local results, total = {}, 0
-    local needle = string.char(value)
     local i = block:find(needle, 1, true)
     while i do
-        total = total + 1
-        if total <= MAX_RESULTS then
-            local addr = region.start + i - 1
-            results[total] = { address = addr, hex = hexAddr(addr), value = value }
+        local addr = region.start + i - 1
+        if not aligned or addr % size == 0 then
+            total = total + 1
+            if total <= MAX_RESULTS then
+                results[total] = { address = addr, hex = hexAddr(addr), value = unsigned }
+            end
         end
         i = block:find(needle, i + 1, true)
     end
@@ -558,8 +582,11 @@ function Memory.snapshot(name, opts)
              start = hexAddr(region.start) }
 end
 
--- opts: addresses (only compare these), oldValue (keep entries whose old
--- byte equals it), minDelta (keep entries with |diff| >= it).
+-- Snapshots are raw bytes, so one snapshot can be compared at any width.
+-- opts: size (1/2/4), signed (compare as signed numbers), aligned (size > 1;
+-- default true), addresses (only compare values starting at these),
+-- oldValue (keep entries whose old value equals it), minDelta (keep
+-- entries with |diff| >= it).
 -- Returns (changes capped at MAX_RESULTS, total matches).
 function Memory.compare(name, filter, opts)
     name = name or "default"
@@ -572,13 +599,25 @@ function Memory.compare(name, filter, opts)
         and filter ~= "same" and filter ~= "unchanged" then
         return { error = "Invalid filter: use changed/increased/decreased/same" }
     end
+    local size, err = checkSize(opts.size)
+    if not size then return { error = err } end
 
     local current = readBlock(snapshot.start, snapshot.length, snapshot.domain)
     local old = snapshot.data
     local changes, total = {}, 0
+    local fmt = (opts.signed and "<i" or "<I") .. size
+    local step = (size > 1 and opts.aligned ~= false) and size or 1
+    local last = snapshot.length - size + 1  -- last offset where a whole value fits
+
+    -- First 1-based offset >= i whose address is a multiple of `step`
+    local function alignUp(i)
+        local r = (snapshot.start + i - 1) % step
+        return r == 0 and i or i + step - r
+    end
 
     local function consider(i)
-        local o, c = old:byte(i), current:byte(i)
+        local o = string.unpack(fmt, old, i)
+        local c = string.unpack(fmt, current, i)
         local diff = c - o
         local include
         if filter == "changed" then include = (diff ~= 0)
@@ -601,17 +640,25 @@ function Memory.compare(name, filter, opts)
         for _, a in ipairs(opts.addresses) do
             local addr = parseAddress(a)
             local i = addr and (addr - snapshot.start + 1)
-            if i and i >= 1 and i <= snapshot.length then consider(i) end
+            if i and i >= 1 and i <= last then consider(i) end
         end
     elseif filter == "same" or filter == "unchanged" then
-        for i = 1, snapshot.length do consider(i) end
+        for i = alignUp(1), last, step do consider(i) end
     else
-        -- Skip identical 4 KB pages wholesale; only diff pages that changed.
+        -- Skip identical 4 KB pages wholesale; only diff values that have
+        -- a byte in a page that changed (including values straddling in
+        -- from the previous page).
         local PAGE = 4096
+        local nextI = alignUp(1)  -- offsets below this were already considered
         for p = 1, snapshot.length, PAGE do
             local q = math.min(p + PAGE - 1, snapshot.length)
             if old:sub(p, q) ~= current:sub(p, q) then
-                for i = p, q do consider(i) end
+                local i = math.max(nextI, alignUp(math.max(1, p - size + 1)))
+                while i <= q and i <= last do
+                    consider(i)
+                    i = i + step
+                end
+                nextI = i
             end
         end
     end
@@ -626,8 +673,8 @@ local CPU = {}
 
 -- MelonDS exposes "ARM9 r0".."ARM9 r15" and "ARM7 r0".."ARM7 r15" (no CPSR,
 -- so no flags or Thumb bit). r15 is the core's pipelined PC, which runs
--- ahead of the executing instruction; exec breakpoints report the exact
--- instruction address instead.
+-- ahead of the executing instruction (+8 in ARM state, +4 in Thumb);
+-- breakpoint hits report the exact instruction address instead.
 function CPU.getState()
     local regs = emu.getregisters()
     if not regs then
@@ -661,6 +708,217 @@ function CPU.getPC()
     local regs = emu.getregisters()
     if not regs then return 0 end
     return regs["ARM9 r15"] or 0
+end
+
+-- ═══════════════════════════════════════════════════════════════
+-- WHICH CPU MADE A MEMORY ACCESS
+-- ═══════════════════════════════════════════════════════════════
+--
+-- BizHawk 2.11.1's MelonDS core reports the memory callbacks of BOTH CPUs
+-- as "ARM9 System Bus" (see the FIXME in MelonDS.IDebuggable.cs) and says
+-- nothing about which CPU it was. During a read/write callback the
+-- accessing CPU is in the middle of its instruction: its r15 is the
+-- instruction address + 8 (ARM) or + 4 (Thumb), and its other registers
+-- still hold their values from before the instruction (melonDS writes
+-- loaded values and base write-back after the access). So each CPU's
+-- current instruction is decoded and the one that accesses this address
+-- is taken. During an execute callback the executing CPU's r15 is the
+-- callback address + 8 (ARM) or + 4 (Thumb) exactly.
+
+-- Main RAM (0x02000000-0x02FFFFFF, mirrored) is the same memory for both
+-- CPUs. Elsewhere (I/O, VRAM, WRAM, TCM, BIOS) the same address means
+-- different things to the ARM7, so its accesses there aren't hits.
+local function isSharedRam(addr) return addr >= 0x02000000 and addr <= 0x02FFFFFF end
+
+local function popcount(v)
+    local n = 0
+    while v ~= 0 do n = n + (v & 1); v = v >> 1 end
+    return n
+end
+
+local function asr32(v, s)
+    if s >= 32 then return (v & 0x80000000) ~= 0 and 0xFFFFFFFF or 0 end
+    local r = v >> s
+    if (v & 0x80000000) ~= 0 then r = r | ((0xFFFFFFFF << (32 - s)) & 0xFFFFFFFF) end
+    return r
+end
+
+-- ARM-mode data access of instruction `op` with registers R[0..15].
+-- Returns kind ("read"/"write"/"swap"), first address, last address and
+-- access size, or nil if `op` doesn't access data memory. The address is
+-- nil when it can't be worked out (RRX offset needs the carry flag).
+local function armAccess(op, R)
+    if (op >> 28) == 0xF then return nil end  -- unconditional space (PLD, BLX): no data access
+    local rn = R[(op >> 16) & 0xF]
+    local pre = (op >> 24) & 1 == 1
+    local up = (op >> 23) & 1 == 1
+    local load = (op >> 20) & 1 == 1
+    local function ea(off)
+        if not pre then return rn end
+        return (up and rn + off or rn - off) & 0xFFFFFFFF
+    end
+    if (op >> 26) & 3 == 1 then  -- LDR/STR/LDRB/STRB
+        local regOff = (op >> 25) & 1 == 1
+        if regOff and (op >> 4) & 1 == 1 then return nil end  -- undefined
+        local size = (op >> 22) & 1 == 1 and 1 or 4
+        local off
+        if not regOff then
+            off = op & 0xFFF
+        else
+            local rm, st, sh = R[op & 0xF], (op >> 5) & 3, (op >> 7) & 0x1F
+            if st == 0 then off = (rm << sh) & 0xFFFFFFFF
+            elseif st == 1 then off = sh == 0 and 0 or rm >> sh
+            elseif st == 2 then off = asr32(rm, sh == 0 and 32 or sh)
+            elseif sh ~= 0 then off = ((rm >> sh) | (rm << (32 - sh))) & 0xFFFFFFFF
+            else return load and "read" or "write", nil, nil, size end  -- RRX
+        end
+        local a = ea(off)
+        return load and "read" or "write", a, a + size - 1, size
+    end
+    if (op >> 25) & 7 == 0 and (op & 0x90) == 0x90 then
+        local sh = (op >> 5) & 3
+        if sh == 0 then
+            if (op & 0x0FB00FF0) == 0x01000090 then  -- SWP/SWPB
+                local size = (op >> 22) & 1 == 1 and 1 or 4
+                return "swap", rn, rn + size - 1, size
+            end
+            return nil  -- multiplies
+        end
+        local off = (op >> 22) & 1 == 1 and (((op >> 4) & 0xF0) | (op & 0xF)) or R[op & 0xF]
+        local a = ea(off)
+        if load then  -- LDRH, LDRSB, LDRSH
+            local size = sh == 2 and 1 or 2
+            return "read", a, a + size - 1, size
+        end
+        if sh == 1 then return "write", a, a + 1, 2 end   -- STRH
+        return sh == 2 and "read" or "write", a, a + 7, 8  -- LDRD / STRD
+    end
+    if (op >> 25) & 7 == 4 then  -- LDM/STM
+        local n = popcount(op & 0xFFFF)
+        if n == 0 then return nil end
+        local lo
+        if up then lo = pre and rn + 4 or rn else lo = pre and rn - 4 * n or rn - 4 * n + 4 end
+        lo = lo & 0xFFFFFFFF
+        return load and "read" or "write", lo, lo + 4 * n - 1, 4
+    end
+    return nil
+end
+
+-- Thumb-mode data access of the 16-bit instruction `op` (see armAccess).
+local function thumbAccess(op, R)
+    local rb, ro = R[(op >> 3) & 7], R[(op >> 6) & 7]
+    local imm5 = (op >> 6) & 0x1F
+    if (op >> 11) == 0x09 then  -- LDR Rd, [PC, #imm]
+        local a = ((R[15] & ~2) + (op & 0xFF) * 4) & 0xFFFFFFFF
+        return "read", a, a + 3, 4
+    elseif (op >> 12) == 0x5 then  -- register offset
+        local a = (rb + ro) & 0xFFFFFFFF
+        local opc = (op >> 9) & 7
+        local size = ({ [0] = 4, 2, 1, 1, 4, 2, 1, 2 })[opc]
+        return opc >= 3 and "read" or "write", a, a + size - 1, size
+    elseif (op >> 13) == 0x3 then  -- STR/LDR/STRB/LDRB #imm5
+        local size = (op >> 12) & 1 == 1 and 1 or 4
+        local a = (rb + imm5 * size) & 0xFFFFFFFF
+        return (op >> 11) & 1 == 1 and "read" or "write", a, a + size - 1, size
+    elseif (op >> 12) == 0x8 then  -- STRH/LDRH #imm5
+        local a = (rb + imm5 * 2) & 0xFFFFFFFF
+        return (op >> 11) & 1 == 1 and "read" or "write", a, a + 1, 2
+    elseif (op >> 12) == 0x9 then  -- STR/LDR [SP, #imm]
+        local a = (R[13] + (op & 0xFF) * 4) & 0xFFFFFFFF
+        return (op >> 11) & 1 == 1 and "read" or "write", a, a + 3, 4
+    elseif (op & 0xF600) == 0xB400 then  -- PUSH/POP
+        local n = popcount(op & 0xFF) + ((op >> 8) & 1)
+        local sp = R[13]
+        if (op >> 11) & 1 == 1 then return "read", sp, sp + 4 * n - 1, 4 end
+        local lo = (sp - 4 * n) & 0xFFFFFFFF
+        return "write", lo, lo + 4 * n - 1, 4
+    elseif (op >> 12) == 0xC then  -- STMIA/LDMIA
+        local n = popcount(op & 0xFF)
+        if n == 0 then return nil end
+        local base = R[(op >> 8) & 7]
+        return (op >> 11) & 1 == 1 and "read" or "write", base, base + 4 * n - 1, 4
+    end
+    return nil
+end
+
+-- Work out which CPU's current instruction made a `kind` ("read"/"write")
+-- access to `addr`. Returns { cpu = 9|7, pc = instruction address,
+-- thumb = bool, size = access size } or nil when it can't be told.
+local function attributeAccess(kind, addr)
+    local regs = emu.getregisters()
+    if not regs then return nil end
+    local best, bestScore, tie = nil, 0, false
+    local word = addr & ~3
+    for _, n in ipairs({ 9, 7 }) do
+        local R = {}
+        for r = 0, 15 do R[r] = regs["ARM" .. n .. " r" .. r] or 0 end
+        local domain = "ARM" .. n .. " System Bus"
+        for _, thumb in ipairs({ false, true }) do
+            local pc = (R[15] - (thumb and 4 or 8)) & 0xFFFFFFFF
+            local ok, op
+            if thumb then ok, op = pcall(memory.read_u16_le, pc, domain)
+            elseif pc & 3 == 0 then ok, op = pcall(memory.read_u32_le, pc, domain) end
+            if ok and type(op) == "number" then
+                local k, lo, hi, size = (thumb and thumbAccess or armAccess)(op, R)
+                if k == kind or k == "swap" then
+                    -- 2: the instruction's address range covers this access;
+                    -- 1: right kind of instruction, address unknown.
+                    local score = 1
+                    if lo then score = (word >= (lo & ~3) and word <= (hi & ~3)) and 2 or 0 end
+                    if score > bestScore then
+                        best, bestScore, tie = { cpu = n, pc = pc, thumb = thumb, size = size }, score, false
+                    elseif score > 0 and score == bestScore and best and best.cpu ~= n then
+                        tie = true
+                    end
+                end
+            end
+        end
+    end
+    if tie then return nil end
+    return best
+end
+
+-- For an execute callback at `addr`: is the ARM9 executing it? Returns
+-- false (ARM state) or true (Thumb) if so, nil if not. One register read,
+-- as this runs for every instruction while tracing.
+local function arm9Executing(addr)
+    local d = ((emu.getregister("ARM9 r15") or 0) - addr) & 0xFFFFFFFF
+    if d == 8 then return false elseif d == 4 then return true end
+    return nil
+end
+
+-- The same test for a callback that sees every instruction, as tracing
+-- does. Reading a register is the costly part of a trace callback, so
+-- this reads ARM9 r15 only when the flow of instructions breaks: the core
+-- runs each CPU for a stretch at a time, and an instruction that directly
+-- follows the last one (+4 in ARM state, +2 in Thumb) comes from the same
+-- CPU. The only case this gets wrong is the other CPU resuming at exactly
+-- that next address. Make a new one for each trace.
+local function newArm9Tracker()
+    local last, lastArm9, lastThumb = nil, false, false
+    return function(addr)
+        if last then
+            local step = (addr - last) & 0xFFFFFFFF
+            if lastArm9 then
+                if step == (lastThumb and 2 or 4) then last = addr; return lastThumb end
+            elseif step == 2 or step == 4 then
+                last = addr; return nil
+            end
+        end
+        local thumb = arm9Executing(addr)
+        last, lastArm9, lastThumb = addr, thumb ~= nil, thumb or false
+        return thumb
+    end
+end
+
+-- For an execute callback at `addr`: which CPU is executing it (9, 7 or
+-- nil) and whether in Thumb state.
+local function executingCpu(addr)
+    local thumb = arm9Executing(addr)
+    if thumb ~= nil then return 9, thumb end
+    local d = ((emu.getregister("ARM7 r15") or 0) - addr) & 0xFFFFFFFF
+    if d == 8 then return 7, false elseif d == 4 then return 7, true end
+    return nil, false
 end
 
 -- ═══════════════════════════════════════════════════════════════
@@ -780,14 +1038,38 @@ function Breakpoints.add(bpType, addr, options)
     -- Runs inside the core's memory callback: keep it cheap (no file I/O,
     -- no console spam) since hot addresses can fire thousands of times a frame.
     local callback = function(address, value, flags)
-        -- For execute breakpoints `address` is the exact instruction address.
-        local pc = (bpType == "execute") and address or CPU.getPC()
+        -- The core reports both CPUs' accesses here (see "WHICH CPU MADE A
+        -- MEMORY ACCESS"), so find the CPU and the instruction first.
+        local cpu, pc, thumb
+        if bpType == "execute" then
+            cpu, thumb = executingCpu(address)
+            pc = address
+        else
+            local who = attributeAccess(bpType, address)
+            if who then
+                cpu, pc, thumb = who.cpu, who.pc, who.thumb
+                -- Read callbacks come before the read, with value 0; the
+                -- value being read is still in memory. (Only main RAM is
+                -- peeked: reading I/O registers can have side effects.)
+                if bpType == "read" and isSharedRam(address) then
+                    local rd = ({ [1] = memory.readbyte, [2] = memory.read_u16_le })[who.size]
+                        or memory.read_u32_le
+                    local ok, v = pcall(rd, address, "ARM" .. cpu .. " System Bus")
+                    if ok and type(v) == "number" then value = v end
+                end
+            end
+        end
+        -- An ARM7 access outside main RAM is to a different place than
+        -- this ARM9 address (I/O, VRAM, WRAM and BIOS differ per CPU).
+        if cpu == 7 and not isSharedRam(address) then return end
         local info = {
             breakpointId = id,
             type = bpType,
             address = hexAddr(address),
             value = value,
-            PC = hexAddr(pc),
+            cpu = cpu and ("ARM" .. cpu) or "unknown",
+            thumb = cpu and thumb or nil,
+            PC = pc and hexAddr(pc) or nil,
             registers = CPU.getRegisters(),
             timestamp = os.time(),
             frameCount = emu.framecount()
@@ -803,7 +1085,7 @@ function Breakpoints.add(bpType, addr, options)
         if bp then
             bp.hitCount = (bp.hitCount or 0) + 1
             if bp.hitCount == 1 then
-                log("Breakpoint " .. id .. " first hit at PC " .. hexAddr(pc))
+                log("Breakpoint " .. id .. " first hit at PC " .. (pc and hexAddr(pc) or "unknown"))
             end
         end
 
@@ -902,8 +1184,9 @@ end
 -- TRACE LOGGER API
 -- ═══════════════════════════════════════════════════════════════
 
--- Execution trace via event.onmemoryexecuteany: fires before every ARM9
--- instruction, so it is CPU-intensive. Recording stops by itself after
+-- Execution trace via event.onmemoryexecuteany: fires before every
+-- instruction of BOTH CPUs (the ARM7's are skipped here), so it is
+-- CPU-intensive. Recording stops by itself after
 -- `limit` instructions (default traceMaxLines). Requires JIT disabled.
 local Trace = {}
 local traceGuid = nil
@@ -923,9 +1206,12 @@ function Trace.start(limit)
     end
     stopTraceCallback()
     traceLog = {}
+    local arm9Thumb = newArm9Tracker()
     local ok, guid = pcall(event.onmemoryexecuteany, function(addr)
+        local thumb = arm9Thumb(addr)
+        if thumb == nil then return end  -- an ARM7 instruction
         local n = #traceLog + 1
-        traceLog[n] = { pc = hexAddr(addr) }
+        traceLog[n] = { pc = hexAddr(addr), thumb = thumb or nil }
         if n >= limit then stopTraceCallback() end
     end, "trace", DEFAULT_SYSTEM_DOMAIN)
     if not ok then
@@ -967,8 +1253,12 @@ function Trace.hotspots(frames, topN)
         return { error = "Invalid frames: must be an integer 1-60" }
     end
     stopTraceCallback()
-    local counts, total = {}, 0
+    local counts, thumbs, total, arm7 = {}, {}, 0, 0
+    local arm9Thumb = newArm9Tracker()
     local ok, guid = pcall(event.onmemoryexecuteany, function(addr)
+        local thumb = arm9Thumb(addr)
+        if thumb == nil then arm7 = arm7 + 1; return end
+        if thumb then thumbs[addr] = true end
         counts[addr] = (counts[addr] or 0) + 1
         total = total + 1
     end, "hotspots", DEFAULT_SYSTEM_DOMAIN)
@@ -985,10 +1275,11 @@ function Trace.hotspots(frames, topN)
     table.sort(list, function(a, b) return a.count > b.count end)
     local top = {}
     for i = 1, math.min(topN, #list) do
-        top[i] = { pc = hexAddr(list[i].addr), count = list[i].count }
+        top[i] = { pc = hexAddr(list[i].addr), count = list[i].count,
+                   thumb = thumbs[list[i].addr] }
     end
     return { framesTraced = frames, instructionsExecuted = total,
-             uniqueAddresses = #list, hotspots = top }
+             arm7InstructionsSkipped = arm7, uniqueAddresses = #list, hotspots = top }
 end
 
 -- ═══════════════════════════════════════════════════════════════
@@ -1134,6 +1425,60 @@ end
 -- COMMAND PROCESSOR
 -- ═══════════════════════════════════════════════════════════════
 
+-- ═══════════════════════════════════════════════════════════════
+-- NDS TOUCH COORDINATES
+-- joypad.setanalog stores a value as a sticky autohold, and BizHawk XORs
+-- autoholds against the live controller: when the live axis is also off
+-- neutral (by default the mouse is bound to Touch X / Touch Y), the result
+-- snaps to neutral, so every tap landed at (128, 96). joypad.set ignores
+-- numbers. joypad.setfrommnemonicstr instead fills BizHawk's per-frame
+-- override adapter, axes included, and the next joypad.set call writes
+-- those overrides straight into the live controller, past the mouse; with
+-- the autohold cleared the XOR then passes them through. BizHawk clears
+-- the overrides every frame, so this runs once per frame.
+-- ═══════════════════════════════════════════════════════════════
+
+-- The NDS controller's input-log mnemonic (BizHawk MelonDS.cs
+-- NDSController): its 4 axes (Touch X, Touch Y, Mic Volume, GBA Light
+-- Sensor) as numbers, then one character for each of its 17 bool buttons.
+-- The bools are all left up here: the joypad.set that follows sets every
+-- one of them again.
+local NDS_BUTTON_COUNT = 17
+
+local function axisInt(v, default)
+    v = tonumber(v)
+    return v and math.floor(v) or default
+end
+
+-- Queue Touch X / Touch Y overrides for the coming frame. Returns false if
+-- this BizHawk can't (not NDS, or no joypad.setfrommnemonicstr); the caller
+-- then falls back to joypad.setanalog. Call joypad.set afterwards in the
+-- same frame: that is what applies the overrides.
+local function overrideTouchAxes(x, y)
+    if not joypad.setfrommnemonicstr or emu.getsystemid() ~= "NDS" then
+        return false
+    end
+    local cur = joypad.get() or {}
+    joypad.setfrommnemonicstr(string.format("|%d,%d,%d,%d,%s|",
+        axisInt(x, 128), axisInt(y, 96),
+        axisInt(cur["Mic Volume"], 100), axisInt(cur["GBA Light Sensor"], 0),
+        string.rep(".", NDS_BUTTON_COUNT)))
+    -- An earlier setanalog hold on the same axis would XOR the override
+    -- back to neutral.
+    joypad.setanalog({ ["Touch X"] = "", ["Touch Y"] = "" })
+    return true
+end
+
+-- Hold the stylus down at (x, y) for the coming frame.
+local function touchThisFrame(x, y)
+    local ds = joypad.get() or {}
+    ds["Touch"] = true
+    if not overrideTouchAxes(x, y) then
+        joypad.setanalog({ ["Touch X"] = x, ["Touch Y"] = y })
+    end
+    joypad.set(ds)
+end
+
 local function dispatchCommand(cmd)
     if type(cmd) ~= "table" or not cmd.action then
         return { success = false, error = "Invalid command" }
@@ -1141,14 +1486,15 @@ local function dispatchCommand(cmd)
 
     local action = cmd.action
     local response = { success = true, action = action }
-    local region = { domain = cmd.domain, start = cmd.start, length = cmd.length }
+    local region = { domain = cmd.domain, start = cmd.start, length = cmd.length,
+                     size = cmd.size, aligned = cmd.aligned }
 
     -- Memory commands
     if action == "memory.read" then
-        response.data = Memory.read(cmd.address, cmd.domain)
+        response.data = Memory.read(cmd.address, cmd.domain, cmd.size)
 
     elseif action == "memory.write" then
-        response.data = Memory.write(cmd.address, cmd.value, cmd.domain)
+        response.data = Memory.write(cmd.address, cmd.value, cmd.domain, cmd.size)
 
     elseif action == "memory.readRange" then
         response.data = Memory.readRange(cmd.address, cmd.length, cmd.domain)
@@ -1161,7 +1507,8 @@ local function dispatchCommand(cmd)
 
     elseif action == "memory.compare" then
         response.data, response.total = Memory.compare(cmd.name, cmd.filter, {
-            addresses = cmd.addresses, oldValue = cmd.oldValue, minDelta = cmd.minDelta })
+            addresses = cmd.addresses, oldValue = cmd.oldValue, minDelta = cmd.minDelta,
+            size = cmd.size, signed = cmd.signed, aligned = cmd.aligned })
 
     elseif action == "memory.getDomains" then
         response.data = Memory.getDomains()
@@ -1327,41 +1674,17 @@ local function dispatchCommand(cmd)
     -- ───────────────────────────── NDS-specific actions ─────────────────────────────
     elseif action == "input.touch" then
         -- Touch the bottom screen at (x, y) for `frames` frames, then release.
-        -- KEY FACTS verified via input.debug on MelonDS NDS core:
-        --   - Touch keys live in joypad.get() (no player arg), not get(1).
-        --   - "Touch" is a digital boolean — settable via joypad.set.
-        --   - "Touch X" / "Touch Y" (with spaces) are NUMERIC controls
-        --     settable via joypad.setanalog. joypad.set ignores numeric
-        --     values for them, leaving the coords stuck at the last
-        --     value (often 255/0 — top-right corner) so the tap fires
-        --     wherever was last set.
-        --   - Pass no player arg (or omit explicitly) so it matches the
-        --     player-nil schema where the NDS controls live.
+        -- NDS touch keys live in joypad.get() with no player arg: "Touch"
+        -- is a bool, "Touch X" / "Touch Y" are axes (see touchThisFrame).
         local x = cmd.x or 0
         local y = cmd.y or 0
         local frames = cmd.frames or 8
         isPausedState = false
         currentState = STATE_RUNNING
-        -- joypad.set with full-state override: get the current input
-        -- table, modify Touch / Touch X / Touch Y, then call joypad.set
-        -- with the FULL table. This bypasses the XorAdapter that breaks
-        -- joypad.setanalog whenever a mouse binding still exists on the
-        -- touch axes (BizHawk XORs sticky autoholds against regular
-        -- inputs, forcing the axis to neutral if both are non-neutral).
-        -- joypad.set is a per-frame OVERRIDE, not a sticky autohold, so
-        -- the XOR doesn't apply.
         local post_x, post_y, post_touch
         for _ = 1, frames do
             if client.unpause then client.unpause() end
-            local ds = joypad.get() or {}
-            ds["Touch"] = true
-            ds["Touch X"] = x
-            ds["Touch Y"] = y
-            joypad.set(ds)
-            -- Also push through setanalog explicitly — some BizHawk
-            -- builds only honor numeric touch values via this API even
-            -- when joypad.set has them in the table.
-            joypad.setanalog({ ["Touch X"] = x, ["Touch Y"] = y })
+            touchThisFrame(x, y)
             local check = joypad.get() or {}
             post_x = check["Touch X"]
             post_y = check["Touch Y"]
@@ -1443,7 +1766,7 @@ local function dispatchCommand(cmd)
         --   press <BTN> [frames]      e.g. "press A 8"
         --   touch <x> <y> [frames]    e.g. "touch 128 96 8"
         --   wait <frames>             e.g. "wait 8"   (emulated frames)
-        --   sleep <seconds>           e.g. "sleep 1.5" (wall-clock real time)
+        --   sleep <seconds>           e.g. "sleep 1.5" (60 frames/s; wall-clock with LuaSocket)
         -- Example: seq = "press A; press Right; press Down; press A; touch 128 96"
         -- (omitted frame counts default to 8, matching input.press / input.touch).
         local seq = cmd.seq or ""
@@ -1473,16 +1796,11 @@ local function dispatchCommand(cmd)
                 local fr = tonumber(tok[4]) or 8
                 for _ = 1, fr do
                     if client.unpause then client.unpause() end
-                    local ds = joypad.get() or {}
-                    ds["Touch"] = true; ds["Touch X"] = x; ds["Touch Y"] = y
-                    joypad.set(ds)
-                    joypad.setanalog({ ["Touch X"] = x, ["Touch Y"] = y })
+                    touchThisFrame(x, y)
                     emu.frameadvance()
                 end
                 if client.unpause then client.unpause() end
-                -- release the digital touch (do NOT re-issue setanalog here:
-                -- a sticky analog touch gets XOR'd to the mouse position and
-                -- would register as a stray touch on later frames).
+                -- release the digital touch
                 joypad.set({ ["Touch"] = false })
                 emu.frameadvance()
                 results[#results + 1] = "touch " .. x .. "," .. y .. " x" .. fr
@@ -1497,9 +1815,9 @@ local function dispatchCommand(cmd)
                 -- during the wait. Faster-than-native speed just advances more
                 -- frames in the same real time (harmless on a settled screen).
                 local secs = tonumber(tok[2]) or 1
-                if socket and socket.gettime then
-                    local deadline = socket.gettime() + secs
-                    while socket.gettime() < deadline do
+                if luasocket and luasocket.gettime then
+                    local deadline = luasocket.gettime() + secs
+                    while luasocket.gettime() < deadline do
                         emu.frameadvance()
                     end
                 else
@@ -1637,8 +1955,10 @@ local function dispatchCommand(cmd)
             response.data = { error = "screenshot.take requires `path`" }
             return response
         end
+        -- EmuHawk saves synchronously (PNG unless the path ends in .jpg) and
+        -- creates missing directories.
         local ok, err = pcall(function() client.screenshot(path) end)
-        response.data = ok and { saved = true, path = path }
+        response.data = ok and { saved = true, path = path, frameCount = emu.framecount() }
                             or  { error = "screenshot failed: " .. tostring(err) }
 
     elseif action == "powcnt.read" then
@@ -1867,67 +2187,138 @@ end
 -- COMMAND CHECK (Socket + File-based)
 -- ═══════════════════════════════════════════════════════════════
 
--- Check for socket commands using LuaSocket (fast path)
-local function checkSocketCommands()
-    if not SOCKET_ENABLED or not socketInitialized then return false end
-
-    -- If a new client connects while we still hold one, the old one is dead
-    -- (the MCP server connects once per run, so a fresh connection means it
-    -- restarted). Swap to the new client and drop the stale one. Otherwise a
-    -- half-open old socket (which never reports "closed") silently swallows
-    -- every future command and hangs the bridge until a Lua reload.
-    if socketClient then
-        local newClient = socketServer:accept()
-        if newClient then
-            pcall(function() socketClient:close() end)
-            newClient:settimeout(0)
-            socketClient = newClient
-            console.log("[SOCKET] New client replaced a stale connection")
-        end
+-- Run one command. pcall so a single command's runtime error doesn't kill
+-- the bridge (and the main loop) and leave BizHawk stale.
+local function runCommand(cmd, channel)
+    lastCommandId = cmd.id
+    log("[" .. channel .. "] Command: " .. tostring(cmd.action) .. " (id=" .. tostring(cmd.id) .. ")")
+    local ok, response = pcall(processCommand, cmd)
+    if not ok then
+        console.log("[" .. channel .. "] Command error: " .. tostring(response))
+        response = { success = false, error = tostring(response) }
     end
+    response.commandId = cmd.id
+    return response
+end
 
-    -- Accept new connection if no current client
-    if not socketClient then
-        local client, err = socketServer:accept()
-        if client then
-            client:settimeout(0)  -- Non-blocking
-            socketClient = client
-            console.log("[SOCKET] Client connected!")
-        end
+-- Socket state (see SOCKET CONFIGURATION at the top)
+local Sock = {
+    available = false,  -- EmuHawk was started with --socket_ip/--socket_port
+    active = false,     -- exchanging messages with an MCP server right now
+    awaiting = false,   -- an answer to our last message is due
+    misses = 0,         -- answers missed in a row
+    pending = nil,      -- response to deliver with the next message
+    nextCheck = 0,      -- os.time() at which to look for a server again
+    seen = nil,         -- last announcement looked at: {pid, port, timestamp}
+}
+
+local function sockSend(msg)
+    local ok, n = pcall(comm.socketServerSend, msg)
+    return ok and type(n) == "number" and n > 0
+end
+
+-- Start the READY/answer exchange on the current connection.
+local function sockStart()
+    Sock.misses = 0
+    Sock.pending = nil
+    -- Without a receive timeout, one unanswered READY would freeze EmuHawk.
+    if not pcall(comm.socketServerSetTimeout, SOCKET_RECEIVE_TIMEOUT_MS) then
+        Sock.active = false
+        Sock.awaiting = false
+        return
+    end
+    Sock.active = sockSend("READY")
+    Sock.awaiting = Sock.active
+    if Sock.active then console.log("[SOCKET] Connected to the MCP server") end
+end
+
+local function sockDrop(why)
+    Sock.active = false
+    Sock.awaiting = false
+    Sock.seen = nil
+    console.log("[SOCKET] " .. why .. "; using file IPC until the MCP server is back")
+end
+
+-- (Re)connect, but only to a server that is still alive. Connecting to a
+-- port nobody listens on is never safe: on Windows it can block EmuHawk for
+-- a couple of seconds, and in BizHawk 2.11.1 on Linux/Mono it can crash
+-- EmuHawk outright (pcall doesn't help). A server that was killed leaves
+-- debug_server.json behind with a timestamp that still looks recent, so a
+-- recent timestamp alone isn't enough: the server must be seen refreshing
+-- it. The first look only notes the announcement; the bridge dials on a
+-- later look once the same server's timestamp has moved on.
+local function sockReconnect()
+    local now = os.time()
+    if now < Sock.nextCheck then return end
+    Sock.nextCheck = now + SOCKET_RECHECK_SECONDS
+    local info = parseJson(readFile(SERVER_INFO_FILE) or "")
+    local stamp = type(info) == "table" and tonumber(info.timestamp) or nil
+    if type(info) ~= "table" or math.type(info.port) ~= "integer" or not stamp
+        or now - stamp > SERVER_INFO_MAX_AGE then
+        Sock.seen = nil
+        return
+    end
+    local seen = Sock.seen
+    if not (seen and seen.pid == info.pid and seen.port == info.port) then
+        -- A server we haven't looked at before: look again before dialing.
+        Sock.seen = {pid = info.pid, port = info.port, timestamp = stamp}
+        return
+    end
+    if stamp <= seen.timestamp then return end  -- not refreshed: maybe dead
+    Sock.seen = nil
+    -- Setting the port makes BizHawk open a new connection.
+    if pcall(comm.socketServerSetPort, info.port) then sockStart() end
+    if not Sock.active then Sock.nextCheck = now + SOCKET_RETRY_AFTER_FAIL end
+end
+
+-- Socket fast path. Returns true if a command was run.
+local function checkSocketCommands()
+    if not Sock.available then return false end
+    if not Sock.active then
+        sockReconnect()
         return false
     end
 
-    -- Try to receive data from client
-    local data, err = socketClient:receive("*l")  -- Read line
-    if data then
-        local cmd = parseJson(data)
-        if cmd and cmd.id then
-            lastCommandId = cmd.id
-            log("[SOCKET] Command: " .. tostring(cmd.action) .. " (id=" .. tostring(cmd.id) .. ")")
-
-            -- pcall so a single command's runtime error doesn't kill the
-            -- bridge (and the main loop) and leave BizHawk stale.
-            local ok, response = pcall(processCommand, cmd)
-            if not ok then
-                console.log("[SOCKET] Command error: " .. tostring(response))
-                response = { success = false, error = tostring(response) }
+    local handled = false
+    if Sock.awaiting then
+        local ok, msg = pcall(comm.socketServerResponse)
+        if not ok or type(msg) ~= "string" or msg == "" then
+            -- No answer (timeout or a dead connection). Don't read again
+            -- yet: the READY sent below doubles as a probe (it fails on a
+            -- dead connection). If the answer was merely late, answers now
+            -- run one behind, which the server handles.
+            Sock.misses = Sock.misses + 1
+            if Sock.misses >= SOCKET_MAX_MISSES then
+                sockDrop("MCP server stopped answering")
+                return false
             end
-            response.commandId = cmd.id
-            
-            -- Send response back via socket
-            local jsonResponse = toJson(response) .. "\n"
-            socketClient:send(jsonResponse)
-            log("[SOCKET] Response sent for command " .. tostring(cmd.id))
-            return true
+            msg = "NONE"
+        else
+            Sock.misses = 0
         end
-    elseif err == "closed" then
-        console.log("[SOCKET] Client disconnected")
-        socketClient:close()
-        socketClient = nil
+        Sock.awaiting = false
+        if msg ~= "NONE" then
+            local cmd = parseJson(msg)
+            if type(cmd) ~= "table" or not cmd.id then
+                -- A garbled frame means the stream is out of step; a new
+                -- connection starts clean.
+                sockDrop("Unreadable message from the MCP server")
+                Sock.nextCheck = 0
+                return false
+            end
+            Sock.pending = runCommand(cmd, "SOCKET")
+            handled = true
+        end
     end
-    -- "timeout" is normal for non-blocking, just means no data
-    
-    return false
+
+    local out = Sock.pending and ("RESULT " .. toJson(Sock.pending)) or "READY"
+    if sockSend(out) then
+        Sock.pending = nil
+        Sock.awaiting = true
+    else
+        sockDrop("Lost the connection to the MCP server")
+    end
+    return handled
 end
 
 
@@ -1947,17 +2338,7 @@ local function checkFileCommands()
     if cmd.id == lastFileCommandId then return end
     lastFileCommandId = cmd.id
 
-    lastCommandId = cmd.id
-    log("[FILE] Processing command: " .. tostring(cmd.action) .. " (id=" .. tostring(cmd.id) .. ")")
-
-    -- pcall so a single command's runtime error doesn't kill the bridge.
-    local ok, response = pcall(processCommand, cmd)
-    if not ok then
-        console.log("[FILE] Command error: " .. tostring(response))
-        response = { success = false, error = tostring(response) }
-    end
-    response.commandId = cmd.id
-
+    local response = runCommand(cmd, "FILE")
     writeFile(RESPONSE_FILE, toJson(response))
     log("[FILE] Response written for command " .. tostring(cmd.id))
 end
@@ -1989,12 +2370,18 @@ console.log("  State: " .. STATE_FILE)
 console.log("  Commands: " .. COMMAND_FILE)
 console.log("")
 
--- Initialize socket server
-if SOCKET_ENABLED then
-    console.log("Socket Mode: ENABLED (TCP server on port " .. SOCKET_PORT .. ")")
-    initSocketServer()
-else
-    console.log("Socket Mode: DISABLED (file-based only)")
+-- Socket fast path: only if EmuHawk was started with the socket flags
+-- (socketServerGetInfo returns "" otherwise).
+do
+    local ok, info = false, nil
+    if comm and comm.socketServerGetInfo then ok, info = pcall(comm.socketServerGetInfo) end
+    Sock.available = ok and type(info) == "string" and info ~= ""
+    if Sock.available then
+        console.log("Socket Mode: ENABLED (BizHawk comm client -> " .. info .. ")")
+        sockStart()
+    else
+        console.log("Socket Mode: OFF (start EmuHawk with --socket_ip=127.0.0.1 --socket_port=9876 to enable); using file IPC")
+    end
 end
 console.log("")
 

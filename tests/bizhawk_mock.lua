@@ -12,6 +12,12 @@
     - a script blocked in emu.frameadvance() is NOT resumed while paused;
       emu.yield() is resumed every host tick regardless
     - joypad.setanalog values are sticky autoholds; "" clears one
+    - the core sees each axis as the live controller value XOR'd with the
+      autohold: if both are off neutral, it gets neutral. By default the
+      mouse is bound to the NDS touch axes, so the live value is set
+      (Mock.physicalAxes here)
+    - joypad.setfrommnemonicstr fills a per-frame override adapter; the
+      next joypad.set writes its axes into the live controller
 
   frameadvance/yield are coroutine yields, so Host.tick() drives the script
   one EmuHawk loop iteration at a time.
@@ -28,6 +34,10 @@ local Mock = {
     inCallback = false,
     joypadSet = {},
     analog = {},
+    physicalAxes = {},   -- e.g. a bound mouse; re-latched every frame
+    liveAxes = {},       -- what joypad.set flushed in for this frame
+    axisOverrides = {},  -- from joypad.setfrommnemonicstr, cleared per frame
+    mnemonics = {},
     slots = {},
     screenshots = {},
     currentDomain = "Main RAM",
@@ -145,7 +155,25 @@ client = {}
 function client.pause() Mock.paused = true end
 function client.unpause() Mock.paused = false end
 function client.ispaused() return Mock.paused end
-function client.screenshot(path) Mock.screenshots[#Mock.screenshots + 1] = path end
+-- Like EmuHawk, saves synchronously; tests put PNG bytes in Mock.screenshotPng.
+function client.screenshot(path)
+    Mock.screenshots[#Mock.screenshots + 1] = path
+    if Mock.screenshotPng then
+        local f = assert(io.open(path, "wb"))
+        f:write(Mock.screenshotPng)
+        f:close()
+    end
+end
+
+-- comm: by default EmuHawk was started without --socket_ip/--socket_port,
+-- in which case socketServerGetInfo() logs and returns "". Tests replace
+-- `comm` with a live client (conftest.FakeBizHawkSocketClient).
+comm = {
+    socketServerGetInfo = function()
+        Mock.logs[#Mock.logs + 1] = "Socket server was not initialized, please initialize it via the command line"
+        return ""
+    end,
+}
 function client.reboot_core() Mock.frame = 0 end
 function client.closerom() Mock.system = "NULL" end
 function client.openrom(path) Mock.system = "NDS"; Mock.openedRom = path end
@@ -161,7 +189,39 @@ end
 joypad = {}
 function joypad.get() local t = {}; for k, v in pairs(Mock.joypadSet) do t[k] = v end; return t end
 function joypad.getimmediate() return {} end
-function joypad.set(t) for k, v in pairs(t) do Mock.joypadSet[k] = v end end
+function joypad.set(t)
+    for k, v in pairs(t) do Mock.joypadSet[k] = v end
+    for k, v in pairs(Mock.axisOverrides) do Mock.liveAxes[k] = v end
+end
+
+local NDS_AXES = { { "Touch X", 128 }, { "Touch Y", 96 }, { "Mic Volume", 100 },
+                   { "GBA Light Sensor", 0 } }
+local NDS_BUTTON_COUNT = 17
+
+-- Parsed like BizHawk's Bk2Controller.SetFromMnemonic for the NDS layout.
+function joypad.setfrommnemonicstr(s)
+    Mock.mnemonics[#Mock.mnemonics + 1] = s
+    local body = s:match("^|(.*)|$")
+    assert(body, "bad mnemonic " .. s)
+    local i = 1
+    for _, axis in ipairs(NDS_AXES) do
+        local j = body:find(",", i, true)
+        Mock.axisOverrides[axis[1]] = assert(math.tointeger(tonumber(body:sub(i, j - 1))))
+        i = j + 1
+    end
+    assert(#body - i + 1 == NDS_BUTTON_COUNT, "bad button field in " .. s)
+end
+
+-- The value the core sees for an axis this frame.
+function Mock.axisSeen(name)
+    local neutral = 0
+    for _, axis in ipairs(NDS_AXES) do if axis[1] == name then neutral = axis[2] end end
+    local live = Mock.liveAxes[name] or Mock.physicalAxes[name] or neutral
+    local hold = Mock.analog[name] or neutral
+    if live == neutral then return hold end
+    if hold == neutral then return live end
+    return neutral
+end
 function joypad.setanalog(t)
     for k, v in pairs(t) do
         local n = math.tointeger(tonumber(v))
@@ -194,9 +254,14 @@ function event.unregisterbyid(id)
     return existed
 end
 
--- Simulate the core touching memory: fires matching callbacks.
-function Mock.access(kind, addr, value, pc)
-    if pc then Mock.regs["ARM9 r15"] = pc end
+-- Simulate the core touching memory: fires matching callbacks. As in
+-- BizHawk's MelonDS core, both CPUs' accesses arrive here, and the
+-- accessing CPU's r15 runs ahead of its instruction at `pc` (+8 in ARM
+-- state, +4 in Thumb). For "execute", `pc` defaults to `addr`. `cpu` is
+-- 9 (default) or 7.
+function Mock.access(kind, addr, value, pc, cpu, thumb)
+    if kind == "execute" then pc = pc or addr end
+    if pc then Mock.regs["ARM" .. (cpu or 9) .. " r15"] = pc + (thumb and 4 or 8) end
     Mock.inCallback = true
     for _, cb in pairs(Mock.callbacks) do
         if cb.kind == kind and (cb.addr == nil or cb.addr == addr) then
@@ -229,6 +294,7 @@ function Host.tick()
         end
         Mock.frame = Mock.frame + 1
         if Mock.onFrame then Mock.onFrame(Mock.frame) end  -- "emulate" the frame
+        Mock.axisOverrides, Mock.liveAxes = {}, {}  -- FrameTick, re-latch
     end
     local ok, why = coroutine.resume(Host.co)
     if not ok then error(why, 0) end
