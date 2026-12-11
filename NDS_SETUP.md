@@ -145,8 +145,8 @@ All of these can also be sent directly with `emu_debug_raw_command(action=..., p
 
 | action | params | returns |
 |---|---|---|
-| `input.set` | `buttons={A=true, Touch=true, "Touch X"=128, "Touch Y"=96}` | digital buttons via `joypad.set` (NDS names are unprefixed: `A`, `Up`, `Touch`), numeric `Touch X`/`Touch Y` routed to `joypad.setanalog`. Accepts both `"Touch X"` (with space, the canonical NDS name) and `"TouchX"` (normalized). Buttons apply to the next frame; touch coords are sticky autoholds until `input.touch_release`. |
-| `input.touch` | `x, y, frames=8` | touches at (x, y) for N frames + releases. **Requires the mouse-rebind workaround documented in Troubleshooting** — without it, mouse XOR forces the tap to land at cursor position regardless of (x, y). |
+| `input.set` | `buttons={A=true, Touch=true, "Touch X"=128, "Touch Y"=96}` | digital buttons via `joypad.set` (NDS names are unprefixed: `A`, `Up`, `Touch`), numeric `Touch X`/`Touch Y` routed to `joypad.setanalog`. Accepts both `"Touch X"` (with space, the canonical NDS name) and `"TouchX"` (normalized). Buttons apply to the next frame; touch coords are sticky autoholds until `input.touch_release`, and while the mouse is bound to the touch axes they snap to (128, 96) (see Troubleshooting). Prefer `input.touch`. |
+| `input.touch` | `x, y, frames=8` | touches at (x, y) for N frames + releases. Sets the coordinates through BizHawk's per-frame input override, so it works with the mouse still bound to the touch axes (see Troubleshooting). |
 | `input.touch_release` | — | releases Touch and clears the analog autoholds |
 | `input.press` | `button="A", frames=8` | press one button for N frames then release. |
 | `input.sequence` | `seq="press A; sleep 6; press A; sleep 2.5; press A; sleep 8; press Right; sleep 0.4; press Down; sleep 0.4; press A; sleep 1"` | runs several input steps in ONE command (one round trip for a whole navigation sequence instead of one per button). `seq` is a flat string: steps split by `;`, fields by spaces. Step forms: `press <BTN> [frames]`, `touch <x> <y> [frames]`, `wait <frames>` (emulated frames, default 8), `sleep <seconds>` (advances frames meanwhile: 60 frames per second, or wall-clock time if LuaSocket is installed in BizHawk). Use `sleep` between screen transitions so the next input lands after the game has settled. Prefer `press A`/`press B` over `touch` for "touch to continue" / menu screens — a `touch` lands at fixed coords and can hit the wrong button. Commands time out after 30s (`DEFAULT_TIMEOUT`), so a full ~20s boot-to-screen batch fits in one command. `emu_ds_input_sequence` builds this string from a typed list of steps. The example above is an illustrative boot-to-in-game navigation (skip the boot splash, pick a menu entry, then move the cursor and confirm). |
@@ -223,36 +223,29 @@ MCP client (and so the server) first, or start EmuHawk without the flags.
 The connection dropped (usually the MCP server stopped). Commands keep working
 through the files; the bridge reconnects by itself once a server is running.
 
-**Touch coords land at the wrong spot (always top-right corner or wherever the mouse cursor is)**
+**Touch coords land at (128, 96) or wherever the mouse is**
 
-BizHawk 2.10+ has a regression: the touch axes go through an
-`XorAdapter` that forces them to neutral when both regular input
-(mouse) and sticky input (Lua autohold) are non-neutral. Since the
-mouse is almost never at a precisely neutral position, every Lua
-`joypad.setanalog` call for `Touch X` / `Touch Y` is XOR'd to the
-mouse cursor position. See [issue #4535](https://github.com/TASEmulators/BizHawk/issues/4535)
-(still open as of October 2026; a fix for the Lua side was proposed in
-[PR #4804](https://github.com/TASEmulators/BizHawk/pull/4804) — check whether
-your build includes it). The maintainers' suggested workaround is to unbind the
-mouse from all three touch controls (`Touch`, `Touch X`, `Touch Y`) where your
-build allows it.
+`joypad.setanalog` stores `Touch X` / `Touch Y` as sticky autoholds, and
+BizHawk XORs autoholds against the live controller: when the live axis is
+off neutral too (EmuHawk binds the mouse to the touch axes by default), the
+result is forced to neutral, (128, 96). See
+[issue #4535](https://github.com/TASEmulators/BizHawk/issues/4535) (a Lua-side
+fix was proposed in [PR #4804](https://github.com/TASEmulators/BizHawk/pull/4804)).
 
-**Workaround (both parts required):**
+`input.touch`, `emu_ds_touch` and `touch` steps in `input.sequence` avoid
+this: they set the coordinates each frame with `joypad.setfrommnemonicstr`,
+which goes through BizHawk's per-frame override adapter, and the next
+`joypad.set` writes them into the live controller in place of the mouse.
+No rebinding is needed. Checked on BizHawk 2.11.1 (Linux) with the default
+bindings: taps at (100, 50), (10, 180), (0, 0) and (255, 191) all reached the
+DS touchscreen controller exactly.
 
-1. **Rebind `Touch` away from the mouse**. Config → Controllers → NDS,
-   find the `Touch` row (defaults to `WMouse L, X1 Touchpad`), and
-   replace it with a keyboard key you won't press during testing —
-   `F12`, `Pause`, etc. BizHawk requires a binding; you can't leave
-   the cell empty.
-2. **Park the mouse cursor at the top-left of the BizHawk window**
-   (or off the window entirely) before scripted taps. The `Touch X` /
-   `Touch Y` rows usually can't be rebound from mouse, so the only
-   way to keep their mouse contribution neutral is to physically place
-   the cursor at (0, 0). XOR with neutral = passthrough.
+`input.set` with `Touch X` / `Touch Y` still uses sticky autoholds, so it is
+still affected. If you need that path, close EmuHawk and clear the mouse from
+the `Touch X` / `Touch Y` entries under `AllTrollersAnalog` → `NDS Controller`
+in `config.ini` (set `"Value": ""`).
 
-After both fixes, `input.touch x=… y=…` lands precisely.
-
-**Touch events still don't register after the XOR fix**
+**Touch events still don't register**
 
 Some games ignore touch on frames when other buttons are also pressed.
 Try `input.touch_release` first, then `input.touch` with `frames>=8`.

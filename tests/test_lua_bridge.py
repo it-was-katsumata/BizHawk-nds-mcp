@@ -64,12 +64,42 @@ def test_input_set_with_nested_buttons(bridge):
 
 
 def test_touch_release_clears_analog_autoholds(bridge):
-    bridge.command("input.touch", x=10, y=20, frames=2)
+    bridge.command("input.set", buttons={"Touch X": 10, "Touch Y": 20})
     assert bridge.mock.analog["Touch X"] == 10
     bridge.command("input.touch_release")
     assert bridge.mock.joypadSet["Touch"] is False
     assert bridge.mock.analog["Touch X"] is None
     assert bridge.mock.analog["Touch Y"] is None
+
+
+def _record_touch_frames(bridge):
+    seen = []
+
+    def frame(_n):
+        if bridge.mock.joypadSet["Touch"]:
+            seen.append((bridge.mock.axisSeen("Touch X"), bridge.mock.axisSeen("Touch Y")))
+    bridge.mock.onFrame = frame
+    return seen
+
+
+def test_touch_lands_at_the_point_with_the_mouse_bound(bridge):
+    # By default EmuHawk binds the mouse to the touch axes; an autohold
+    # XOR'd against it used to send every tap to (128, 96).
+    bridge.mock.physicalAxes["Touch X"] = 37
+    bridge.mock.physicalAxes["Touch Y"] = 150
+    seen = _record_touch_frames(bridge)
+    bridge.command("input.touch", x=100, y=50, frames=3)
+    assert seen == [(100, 50)] * 3
+    assert bridge.mock.analog["Touch X"] is None  # no autohold left over
+    assert bridge.mock.mnemonics[len(bridge.mock.mnemonics)] == "|100,50,100,0,.................|"
+
+
+def test_sequence_touch_lands_at_the_point_with_the_mouse_bound(bridge):
+    bridge.mock.physicalAxes["Touch X"] = 37
+    bridge.mock.physicalAxes["Touch Y"] = 150
+    seen = _record_touch_frames(bridge)
+    bridge.command("input.sequence", seq="touch 10 180 2; touch 255 0 1")
+    assert seen == [(10, 180), (10, 180), (255, 0)]
 
 
 def test_search_scans_main_ram(bridge):

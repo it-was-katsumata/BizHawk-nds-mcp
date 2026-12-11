@@ -1425,6 +1425,60 @@ end
 -- COMMAND PROCESSOR
 -- ═══════════════════════════════════════════════════════════════
 
+-- ═══════════════════════════════════════════════════════════════
+-- NDS TOUCH COORDINATES
+-- joypad.setanalog stores a value as a sticky autohold, and BizHawk XORs
+-- autoholds against the live controller: when the live axis is also off
+-- neutral (by default the mouse is bound to Touch X / Touch Y), the result
+-- snaps to neutral, so every tap landed at (128, 96). joypad.set ignores
+-- numbers. joypad.setfrommnemonicstr instead fills BizHawk's per-frame
+-- override adapter, axes included, and the next joypad.set call writes
+-- those overrides straight into the live controller, past the mouse; with
+-- the autohold cleared the XOR then passes them through. BizHawk clears
+-- the overrides every frame, so this runs once per frame.
+-- ═══════════════════════════════════════════════════════════════
+
+-- The NDS controller's input-log mnemonic (BizHawk MelonDS.cs
+-- NDSController): its 4 axes (Touch X, Touch Y, Mic Volume, GBA Light
+-- Sensor) as numbers, then one character for each of its 17 bool buttons.
+-- The bools are all left up here: the joypad.set that follows sets every
+-- one of them again.
+local NDS_BUTTON_COUNT = 17
+
+local function axisInt(v, default)
+    v = tonumber(v)
+    return v and math.floor(v) or default
+end
+
+-- Queue Touch X / Touch Y overrides for the coming frame. Returns false if
+-- this BizHawk can't (not NDS, or no joypad.setfrommnemonicstr); the caller
+-- then falls back to joypad.setanalog. Call joypad.set afterwards in the
+-- same frame: that is what applies the overrides.
+local function overrideTouchAxes(x, y)
+    if not joypad.setfrommnemonicstr or emu.getsystemid() ~= "NDS" then
+        return false
+    end
+    local cur = joypad.get() or {}
+    joypad.setfrommnemonicstr(string.format("|%d,%d,%d,%d,%s|",
+        axisInt(x, 128), axisInt(y, 96),
+        axisInt(cur["Mic Volume"], 100), axisInt(cur["GBA Light Sensor"], 0),
+        string.rep(".", NDS_BUTTON_COUNT)))
+    -- An earlier setanalog hold on the same axis would XOR the override
+    -- back to neutral.
+    joypad.setanalog({ ["Touch X"] = "", ["Touch Y"] = "" })
+    return true
+end
+
+-- Hold the stylus down at (x, y) for the coming frame.
+local function touchThisFrame(x, y)
+    local ds = joypad.get() or {}
+    ds["Touch"] = true
+    if not overrideTouchAxes(x, y) then
+        joypad.setanalog({ ["Touch X"] = x, ["Touch Y"] = y })
+    end
+    joypad.set(ds)
+end
+
 local function dispatchCommand(cmd)
     if type(cmd) ~= "table" or not cmd.action then
         return { success = false, error = "Invalid command" }
@@ -1620,41 +1674,17 @@ local function dispatchCommand(cmd)
     -- ───────────────────────────── NDS-specific actions ─────────────────────────────
     elseif action == "input.touch" then
         -- Touch the bottom screen at (x, y) for `frames` frames, then release.
-        -- KEY FACTS verified via input.debug on MelonDS NDS core:
-        --   - Touch keys live in joypad.get() (no player arg), not get(1).
-        --   - "Touch" is a digital boolean — settable via joypad.set.
-        --   - "Touch X" / "Touch Y" (with spaces) are NUMERIC controls
-        --     settable via joypad.setanalog. joypad.set ignores numeric
-        --     values for them, leaving the coords stuck at the last
-        --     value (often 255/0 — top-right corner) so the tap fires
-        --     wherever was last set.
-        --   - Pass no player arg (or omit explicitly) so it matches the
-        --     player-nil schema where the NDS controls live.
+        -- NDS touch keys live in joypad.get() with no player arg: "Touch"
+        -- is a bool, "Touch X" / "Touch Y" are axes (see touchThisFrame).
         local x = cmd.x or 0
         local y = cmd.y or 0
         local frames = cmd.frames or 8
         isPausedState = false
         currentState = STATE_RUNNING
-        -- joypad.set with full-state override: get the current input
-        -- table, modify Touch / Touch X / Touch Y, then call joypad.set
-        -- with the FULL table. This bypasses the XorAdapter that breaks
-        -- joypad.setanalog whenever a mouse binding still exists on the
-        -- touch axes (BizHawk XORs sticky autoholds against regular
-        -- inputs, forcing the axis to neutral if both are non-neutral).
-        -- joypad.set is a per-frame OVERRIDE, not a sticky autohold, so
-        -- the XOR doesn't apply.
         local post_x, post_y, post_touch
         for _ = 1, frames do
             if client.unpause then client.unpause() end
-            local ds = joypad.get() or {}
-            ds["Touch"] = true
-            ds["Touch X"] = x
-            ds["Touch Y"] = y
-            joypad.set(ds)
-            -- Also push through setanalog explicitly — some BizHawk
-            -- builds only honor numeric touch values via this API even
-            -- when joypad.set has them in the table.
-            joypad.setanalog({ ["Touch X"] = x, ["Touch Y"] = y })
+            touchThisFrame(x, y)
             local check = joypad.get() or {}
             post_x = check["Touch X"]
             post_y = check["Touch Y"]
@@ -1766,16 +1796,11 @@ local function dispatchCommand(cmd)
                 local fr = tonumber(tok[4]) or 8
                 for _ = 1, fr do
                     if client.unpause then client.unpause() end
-                    local ds = joypad.get() or {}
-                    ds["Touch"] = true; ds["Touch X"] = x; ds["Touch Y"] = y
-                    joypad.set(ds)
-                    joypad.setanalog({ ["Touch X"] = x, ["Touch Y"] = y })
+                    touchThisFrame(x, y)
                     emu.frameadvance()
                 end
                 if client.unpause then client.unpause() end
-                -- release the digital touch (do NOT re-issue setanalog here:
-                -- a sticky analog touch gets XOR'd to the mouse position and
-                -- would register as a stray touch on later frames).
+                -- release the digital touch
                 joypad.set({ ["Touch"] = false })
                 emu.frameadvance()
                 results[#results + 1] = "touch " .. x .. "," .. y .. " x" .. fr

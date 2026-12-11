@@ -857,7 +857,7 @@ def tool_definitions() -> list[Tool]:
         ),
         Tool(
             name="emu_debug_set_input",
-            description="Set controller input. Buttons (A B X Y L R Up Down Left Right Start Select Touch) apply to the next frame; touch coords 'Touch X' (0-255) / 'Touch Y' (0-191) are sticky until raw_command input.touch_release. To hold input over several frames use emu_debug_raw_command with input.press / input.touch / input.sequence.",
+            description="Set controller input. Buttons (A B X Y L R Up Down Left Right Start Select Touch) apply to the next frame; touch coords 'Touch X' (0-255) / 'Touch Y' (0-191) are sticky until raw_command input.touch_release, and snap to (128, 96) while EmuHawk's mouse is bound to the touch axes (the default), so prefer emu_ds_touch for taps. To hold input over several frames use emu_debug_raw_command with input.press / input.touch / input.sequence.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -1016,7 +1016,7 @@ def tool_definitions() -> list[Tool]:
         ),
         Tool(
             name="emu_ds_touch",
-            description="Touch the bottom screen at (x, y) for N frames, then release. Needs the mouse-unbinding workaround in NDS_SETUP.md, or taps land at the mouse cursor.",
+            description="Touch the bottom screen at (x, y) for N frames, then release. Works with EmuHawk's default mouse bindings.",
             inputSchema={
                 "type": "object",
                 "properties": {

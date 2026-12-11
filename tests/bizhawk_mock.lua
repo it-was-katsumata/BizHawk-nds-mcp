@@ -12,6 +12,12 @@
     - a script blocked in emu.frameadvance() is NOT resumed while paused;
       emu.yield() is resumed every host tick regardless
     - joypad.setanalog values are sticky autoholds; "" clears one
+    - the core sees each axis as the live controller value XOR'd with the
+      autohold: if both are off neutral, it gets neutral. By default the
+      mouse is bound to the NDS touch axes, so the live value is set
+      (Mock.physicalAxes here)
+    - joypad.setfrommnemonicstr fills a per-frame override adapter; the
+      next joypad.set writes its axes into the live controller
 
   frameadvance/yield are coroutine yields, so Host.tick() drives the script
   one EmuHawk loop iteration at a time.
@@ -28,6 +34,10 @@ local Mock = {
     inCallback = false,
     joypadSet = {},
     analog = {},
+    physicalAxes = {},   -- e.g. a bound mouse; re-latched every frame
+    liveAxes = {},       -- what joypad.set flushed in for this frame
+    axisOverrides = {},  -- from joypad.setfrommnemonicstr, cleared per frame
+    mnemonics = {},
     slots = {},
     screenshots = {},
     currentDomain = "Main RAM",
@@ -179,7 +189,39 @@ end
 joypad = {}
 function joypad.get() local t = {}; for k, v in pairs(Mock.joypadSet) do t[k] = v end; return t end
 function joypad.getimmediate() return {} end
-function joypad.set(t) for k, v in pairs(t) do Mock.joypadSet[k] = v end end
+function joypad.set(t)
+    for k, v in pairs(t) do Mock.joypadSet[k] = v end
+    for k, v in pairs(Mock.axisOverrides) do Mock.liveAxes[k] = v end
+end
+
+local NDS_AXES = { { "Touch X", 128 }, { "Touch Y", 96 }, { "Mic Volume", 100 },
+                   { "GBA Light Sensor", 0 } }
+local NDS_BUTTON_COUNT = 17
+
+-- Parsed like BizHawk's Bk2Controller.SetFromMnemonic for the NDS layout.
+function joypad.setfrommnemonicstr(s)
+    Mock.mnemonics[#Mock.mnemonics + 1] = s
+    local body = s:match("^|(.*)|$")
+    assert(body, "bad mnemonic " .. s)
+    local i = 1
+    for _, axis in ipairs(NDS_AXES) do
+        local j = body:find(",", i, true)
+        Mock.axisOverrides[axis[1]] = assert(math.tointeger(tonumber(body:sub(i, j - 1))))
+        i = j + 1
+    end
+    assert(#body - i + 1 == NDS_BUTTON_COUNT, "bad button field in " .. s)
+end
+
+-- The value the core sees for an axis this frame.
+function Mock.axisSeen(name)
+    local neutral = 0
+    for _, axis in ipairs(NDS_AXES) do if axis[1] == name then neutral = axis[2] end end
+    local live = Mock.liveAxes[name] or Mock.physicalAxes[name] or neutral
+    local hold = Mock.analog[name] or neutral
+    if live == neutral then return hold end
+    if hold == neutral then return live end
+    return neutral
+end
 function joypad.setanalog(t)
     for k, v in pairs(t) do
         local n = math.tointeger(tonumber(v))
@@ -252,6 +294,7 @@ function Host.tick()
         end
         Mock.frame = Mock.frame + 1
         if Mock.onFrame then Mock.onFrame(Mock.frame) end  -- "emulate" the frame
+        Mock.axisOverrides, Mock.liveAxes = {}, {}  -- FrameTick, re-latch
     end
     local ok, why = coroutine.resume(Host.co)
     if not ok then error(why, 0) end

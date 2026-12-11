@@ -84,9 +84,9 @@ def test_press_button(server):
 def test_touch_and_release(server):
     r = call(server, "emu_ds_touch", x=40, y=60, frames=2)
     assert r["data"]["touched"] is True
-    assert server.bridge.mock.analog["Touch X"] == 40
+    assert server.bridge.mock.mnemonics[len(server.bridge.mock.mnemonics)] == "|40,60,100,0,.................|"
     call(server, "emu_ds_touch_release")
-    assert server.bridge.mock.analog["Touch X"] is None
+    assert server.bridge.mock.joypadSet["Touch"] is False
 
 
 def test_input_sequence_from_typed_steps(server):

@@ -155,9 +155,8 @@ emu_debug_read_memory_range(address="0x02000000", length=64)
 emu_debug_search_memory(value=1500, size=2)   # a 16-bit value, e.g. money
 ```
 
-**6. Touch the bottom screen** (see the touchscreen note in
-[NDS_SETUP.md](NDS_SETUP.md) — a BizHawk XOR quirk requires rebinding the
-`Touch` row and parking the mouse cursor):
+**6. Touch the bottom screen** (works with EmuHawk's default mouse bindings;
+see the touchscreen note in [NDS_SETUP.md](NDS_SETUP.md)):
 ```
 emu_ds_touch(x=128, y=96, frames=8)
 emu_ds_touch_release()
